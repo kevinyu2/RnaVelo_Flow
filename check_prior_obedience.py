@@ -2,7 +2,8 @@
 """
 Does training follow a custom prior?  Two checks for one time pair i -> j (default first -> last).
 
-Priors are given as --prior: matrix files (.npy / .npz, shape (cells at i, cells at j)) or the word uniform.
+Priors are given as --prior: prior folders (make_test_priors.py / save_prior), matrix files (.npy / .npz, shape
+(cells at i, cells at j)), or the word uniform.
 
 1) Couplings (no training, seconds):  --config + --prior
    Runs the real training sampler (get_batch_interpolation -> OT plan with the prior) and, on the SAME
@@ -20,8 +21,8 @@ Priors are given as --prior: matrix files (.npy / .npz, shape (cells at i, cells
 
 Usage:
   python check_prior_obedience.py --h5ad H5AD --config train_configs/larry/larry_REOT_custom.json \
-      --prior uniform priors/reverse_pc1.npz
-  python check_prior_obedience.py --h5ad H5AD --prior priors/reverse_pc1.npz --run_dirs RUN1 RUN2 RUN3
+      --prior priors/uniform priors/reverse_pc1
+  python check_prior_obedience.py --h5ad H5AD --prior priors/reverse_pc1 --run_dirs RUN1 RUN2 RUN3
 """
 import argparse
 import copy
@@ -64,7 +65,8 @@ def check_couplings(args, a, X, i, j, T):
     print(f"  {'prior':<16}{'power':>6}{'pc1_corr':>10}{'(no prior)':>12}{'mass_on_Q':>11}{'chance':>8}{'max|d_plan|':>13}")
     for pdir in args.prior:
         for power in [float(p) for p in args.powers.split(",")]:
-            prior = CustomPrior.from_matrix(pdir, i, j, power=power, n_cells_by_time={k: len(x) for k, x in enumerate(X)})
+            prior = (CustomPrior(pdir, power=power) if os.path.isdir(pdir) else
+                     CustomPrior.from_matrix(pdir, i, j, power=power, n_cells_by_time={k: len(x) for k, x in enumerate(X)}))
             FM = ExactOptimalTransportConditionalFlowMatcher(sigma=params["sigma"], ot_method=params["ot_method"],
                                                              entropy_reg=params["entropy_reg"])
             FM.ot_sampler.warn = False
@@ -96,7 +98,9 @@ def check_couplings(args, a, X, i, j, T):
 
 
 def check_runs(args, a, X, i, j, rows):
-    prior = CustomPrior.from_matrix(args.prior[0], i, j) if args.prior else None
+    prior = None
+    if args.prior:
+        prior = CustomPrior(args.prior[0]) if os.path.isdir(args.prior[0]) else CustomPrior.from_matrix(args.prior[0], i, j)
     Qfull = None
     if prior is not None and not isinstance(prior._load(i, j), str):
         Qfull = prior._load(i, j)

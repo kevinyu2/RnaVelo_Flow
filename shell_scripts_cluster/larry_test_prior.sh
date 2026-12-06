@@ -7,7 +7,7 @@
 #SBATCH --mem=32G
 # Sanity test of the custom-prior hook on LARRY (interpolation: train on day 2 & 6, hold out day 4).
 #   1) convert the scVelo output into ContextFlow's input
-#   2) write a test prior matrix for day 2 -> day 6: reverse_pc1 (nonsense on purpose); 'uniform' needs no file
+#   2) write test prior folders (all day pairs): uniform (neutral) and reverse_pc1 (nonsense on purpose)
 #   3) coupling check: does the OT plan follow each prior? (seconds)
 #   4) train three models: no prior, uniform prior, reverse_pc1 prior
 #   5) endpoint check: do the trained flows follow the prior?
@@ -26,12 +26,12 @@ OUT=experiment_figures/prior_test
 python datasets/prepare_larry.py --input "$VELO_H5AD" --output "$H5AD"
 python make_test_priors.py --h5ad "$H5AD" --out priors
 python check_prior_obedience.py --h5ad "$H5AD" --config train_configs/larry/larry_REOT_custom.json \
-    --prior uniform priors/reverse_pc1.npz --powers 1,5
+    --prior priors/uniform priors/reverse_pc1 --powers 1,5
 
 COMMON=(--config_dir train_configs/larry --h5ad_path "$H5AD" --interpolation True --train_idx 0 2 --test_idx 1 --fig_root "$OUT")
 python main.py "${COMMON[@]}" --train_config larry_EOT         --new_experiment no_prior
 python main.py "${COMMON[@]}" --train_config larry_REOT_custom --new_experiment uniform_prior --prior_matrix uniform
-python main.py "${COMMON[@]}" --train_config larry_REOT_custom --new_experiment reverse_prior --prior_matrix priors/reverse_pc1.npz
+python main.py "${COMMON[@]}" --train_config larry_REOT_custom --new_experiment reverse_prior --custom_prior_dir priors/reverse_pc1
 
-python check_prior_obedience.py --h5ad "$H5AD" --prior priors/reverse_pc1.npz \
+python check_prior_obedience.py --h5ad "$H5AD" --prior priors/reverse_pc1 \
     --run_dirs $(dirname $(find "$OUT" -name trajectory_points.npz | sort))

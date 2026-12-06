@@ -84,3 +84,8 @@ datasets/h5ad_processed_datasets/
 datasets/orthodb/
 datasets/metadata/
 experiment_figures/
+# rna-velocity fork: generated outputs
+results/
+priors/
+*.out
+*.err

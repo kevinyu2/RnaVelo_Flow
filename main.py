@@ -108,18 +108,22 @@ if __name__ == "__main__":
     parser.add_argument("--prior_power", type=float, default=None, help="Overrides params['prior_power']")
     parser.add_argument("--n_epochs", type=int, default=None, help="Overrides params['n_epochs']")
     parser.add_argument("--fig_root", type=str, default="./experiment_figures", help="Where experiment folders go")
+    parser.add_argument("--out_dir", type=str, default=None,
+                        help="Write this run's outputs exactly here (overrides fig_root/new_experiment naming)")
     args = parser.parse_args()
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
 
     num_folds = args.n_folds
     use_all_data = args.use_all_data
-    if args.new_experiment is not None:
+    if args.out_dir is not None:
+        fig_folder_address = args.out_dir
+    elif args.new_experiment is not None:
         fig_folder_address = f'{args.fig_root}/use_all_data_{args.use_all_data}_{os.path.basename(args.h5ad_path).split("_")[0]}/{args.new_experiment}/{args.train_config}'
     else:
         fig_folder_address = f'{args.fig_root}/use_all_data_{args.use_all_data}_{os.path.basename(args.h5ad_path).split("_")[0]}/{args.train_config}'
     curr_i = 0
-    if os.path.exists(fig_folder_address):
+    if os.path.exists(fig_folder_address) and args.out_dir is None:
         while os.path.exists(fig_folder_address):
             fig_folder_address = fig_folder_address + f'_{curr_i}'
             curr_i += 1
@@ -158,6 +162,9 @@ if __name__ == "__main__":
     if args.prior_matrix is not None:
         params['ot_method'], params['OT_reg_variation'] = 'sinkhorn_relative_entropy', 'custom'
         ti = sorted(args.train_idx) if args.train_idx else [0, total_times - 1]
+        if len(ti) > 2 and not args.prior_pair:
+            raise SystemExit("--prior_matrix holds ONE time pair, but this model trains on several consecutive pairs; "
+                             "use --custom_prior_dir with one matrix per pair (src.custom_prior.save_prior)")
         pi_, pj_ = (int(x) for x in args.prior_pair.split('-')) if args.prior_pair else (ti[0], ti[-1])
         custom_prior = CustomPrior.from_matrix(args.prior_matrix, pi_, pj_, power=params.get('prior_power', 1.0),
                                                floor=params.get('prior_floor', 1e-12),
@@ -181,7 +188,7 @@ if __name__ == "__main__":
             train_idx, test_idx = train_test_split(np.arange(len(X_phate))[1:], test_size=args.test_size, random_state=44) # for this it's 123
         else:
             train_idx = args.train_idx
-            test_idx = args.test_idx
+            test_idx = args.test_idx or []      # no held-out time point (e.g. a 2->4 or 2+4+6 model)
         train_idx, test_idx = sorted(train_idx), sorted(test_idx)
         if custom_prior is not None and args.interpolation:
             for a_, b_ in zip(train_idx[:-1], train_idx[1:]):

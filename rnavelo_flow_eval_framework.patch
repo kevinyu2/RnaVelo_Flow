@@ -1,0 +1,829 @@
+diff --git a/.gitignore b/.gitignore
+index af811c5..544c392 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -83,4 +83,9 @@ datasets/raw_datasets/*
+ datasets/h5ad_processed_datasets/
+ datasets/orthodb/
+ datasets/metadata/
+-experiment_figures/
+\ No newline at end of file
++experiment_figures/
++# rna-velocity fork: generated outputs
++results/
++priors/
++*.out
++*.err
+diff --git a/check_prior_obedience.py b/check_prior_obedience.py
+index 2c51d77..e670fae 100644
+--- a/check_prior_obedience.py
++++ b/check_prior_obedience.py
+@@ -2,7 +2,8 @@
+ """
+ Does training follow a custom prior?  Two checks for one time pair i -> j (default first -> last).
+ 
+-Priors are given as --prior: matrix files (.npy / .npz, shape (cells at i, cells at j)) or the word uniform.
++Priors are given as --prior: prior folders (make_test_priors.py / save_prior), matrix files (.npy / .npz, shape
++(cells at i, cells at j)), or the word uniform.
+ 
+ 1) Couplings (no training, seconds):  --config + --prior
+    Runs the real training sampler (get_batch_interpolation -> OT plan with the prior) and, on the SAME
+@@ -20,8 +21,8 @@ Priors are given as --prior: matrix files (.npy / .npz, shape (cells at i, cells
+ 
+ Usage:
+   python check_prior_obedience.py --h5ad H5AD --config train_configs/larry/larry_REOT_custom.json \
+-      --prior uniform priors/reverse_pc1.npz
+-  python check_prior_obedience.py --h5ad H5AD --prior priors/reverse_pc1.npz --run_dirs RUN1 RUN2 RUN3
++      --prior priors/uniform priors/reverse_pc1
++  python check_prior_obedience.py --h5ad H5AD --prior priors/reverse_pc1 --run_dirs RUN1 RUN2 RUN3
+ """
+ import argparse
+ import copy
+@@ -64,7 +65,8 @@ def check_couplings(args, a, X, i, j, T):
+     print(f"  {'prior':<16}{'power':>6}{'pc1_corr':>10}{'(no prior)':>12}{'mass_on_Q':>11}{'chance':>8}{'max|d_plan|':>13}")
+     for pdir in args.prior:
+         for power in [float(p) for p in args.powers.split(",")]:
+-            prior = CustomPrior.from_matrix(pdir, i, j, power=power, n_cells_by_time={k: len(x) for k, x in enumerate(X)})
++            prior = (CustomPrior(pdir, power=power) if os.path.isdir(pdir) else
++                     CustomPrior.from_matrix(pdir, i, j, power=power, n_cells_by_time={k: len(x) for k, x in enumerate(X)}))
+             FM = ExactOptimalTransportConditionalFlowMatcher(sigma=params["sigma"], ot_method=params["ot_method"],
+                                                              entropy_reg=params["entropy_reg"])
+             FM.ot_sampler.warn = False
+@@ -96,7 +98,9 @@ def check_couplings(args, a, X, i, j, T):
+ 
+ 
+ def check_runs(args, a, X, i, j, rows):
+-    prior = CustomPrior.from_matrix(args.prior[0], i, j) if args.prior else None
++    prior = None
++    if args.prior:
++        prior = CustomPrior(args.prior[0]) if os.path.isdir(args.prior[0]) else CustomPrior.from_matrix(args.prior[0], i, j)
+     Qfull = None
+     if prior is not None and not isinstance(prior._load(i, j), str):
+         Qfull = prior._load(i, j)
+diff --git a/main.py b/main.py
+index 321a84d..9de61a7 100644
+--- a/main.py
++++ b/main.py
+@@ -108,18 +108,22 @@ if __name__ == "__main__":
+     parser.add_argument("--prior_power", type=float, default=None, help="Overrides params['prior_power']")
+     parser.add_argument("--n_epochs", type=int, default=None, help="Overrides params['n_epochs']")
+     parser.add_argument("--fig_root", type=str, default="./experiment_figures", help="Where experiment folders go")
++    parser.add_argument("--out_dir", type=str, default=None,
++                        help="Write this run's outputs exactly here (overrides fig_root/new_experiment naming)")
+     args = parser.parse_args()
+     np.random.seed(args.seed)
+     torch.manual_seed(args.seed)
+ 
+     num_folds = args.n_folds
+     use_all_data = args.use_all_data
+-    if args.new_experiment is not None:
++    if args.out_dir is not None:
++        fig_folder_address = args.out_dir
++    elif args.new_experiment is not None:
+         fig_folder_address = f'{args.fig_root}/use_all_data_{args.use_all_data}_{os.path.basename(args.h5ad_path).split("_")[0]}/{args.new_experiment}/{args.train_config}'
+     else:
+         fig_folder_address = f'{args.fig_root}/use_all_data_{args.use_all_data}_{os.path.basename(args.h5ad_path).split("_")[0]}/{args.train_config}'
+     curr_i = 0
+-    if os.path.exists(fig_folder_address):
++    if os.path.exists(fig_folder_address) and args.out_dir is None:
+         while os.path.exists(fig_folder_address):
+             fig_folder_address = fig_folder_address + f'_{curr_i}'
+             curr_i += 1
+@@ -158,6 +162,9 @@ if __name__ == "__main__":
+     if args.prior_matrix is not None:
+         params['ot_method'], params['OT_reg_variation'] = 'sinkhorn_relative_entropy', 'custom'
+         ti = sorted(args.train_idx) if args.train_idx else [0, total_times - 1]
++        if len(ti) > 2 and not args.prior_pair:
++            raise SystemExit("--prior_matrix holds ONE time pair, but this model trains on several consecutive pairs; "
++                             "use --custom_prior_dir with one matrix per pair (src.custom_prior.save_prior)")
+         pi_, pj_ = (int(x) for x in args.prior_pair.split('-')) if args.prior_pair else (ti[0], ti[-1])
+         custom_prior = CustomPrior.from_matrix(args.prior_matrix, pi_, pj_, power=params.get('prior_power', 1.0),
+                                                floor=params.get('prior_floor', 1e-12),
+@@ -181,7 +188,7 @@ if __name__ == "__main__":
+             train_idx, test_idx = train_test_split(np.arange(len(X_phate))[1:], test_size=args.test_size, random_state=44) # for this it's 123
+         else:
+             train_idx = args.train_idx
+-            test_idx = args.test_idx
++            test_idx = args.test_idx or []      # no held-out time point (e.g. a 2->4 or 2+4+6 model)
+         train_idx, test_idx = sorted(train_idx), sorted(test_idx)
+         if custom_prior is not None and args.interpolation:
+             for a_, b_ in zip(train_idx[:-1], train_idx[1:]):
+diff --git a/make_test_priors.py b/make_test_priors.py
+index d6f062b..18b1806 100644
+--- a/make_test_priors.py
++++ b/make_test_priors.py
+@@ -1,16 +1,16 @@
+ #!/usr/bin/env python
+ """
+-Write a test prior matrix for one time pair (default: first -> last time point, the interpolation pair).
++Write two test matrix methods, each a prior folder with one matrix per time pair (2->4, 4->6, 2->6 for LARRY),
++so every model (2->4, 4->6, 2->6 interpolation, 2+4+6) finds the pairs it trains on:
+ 
+-  <out>/reverse_pc1.npz   a deliberately nonsensical prior: rank source and target cells by PC1 and prefer
+-                      pairing the lowest-PC1 source cells with the HIGHEST-PC1 target cells (and vice versa).
+-                      Q_ij = 1 if |rank_i - (1 - rank_j)| < band, else 0  (ranks scaled to [0, 1]).
+-                      Plain OT pairs cells with similar PC1 (positive PC1 correlation); a model that obeys
+-                      this prior pairs them in reverse (negative correlation).
++  <out>/uniform/       neutral prior (all ones) for every pair. Must reproduce plain entropic OT exactly: a control.
++  <out>/reverse_pc1/   deliberately nonsensical prior: rank source and target cells by PC1 and prefer pairing the
++                       lowest-PC1 source cells with the HIGHEST-PC1 target cells (and vice versa):
++                       Q_ij = 1 if |rank_i - (1 - rank_j)| < band, else 0  (ranks scaled to [0, 1]).
+ 
+-For the neutral control you need no file: pass --prior_matrix uniform (all ones = plain entropic OT).
+-Your own matrix: any non-negative (n_i x n_j) array, rows = cells of time i, cols = cells of time j, both in
+-h5ad order within each day; save with np.save("x.npy", Q) or scipy.sparse.save_npz("x.npz", Q).
++Your own matrix method: write a folder the same way, with src.custom_prior.save_prior(folder, Q, i, j, ...) for
++each time pair (i, j); Q is any non-negative (n_i x n_j) array, rows = cells of time i, cols = cells of time j,
++both in h5ad order within each day.
+ 
+ Usage:
+   python make_test_priors.py --h5ad datasets/h5ad_processed_datasets/LARRY_velocity.h5ad --out priors
+@@ -23,39 +23,53 @@ import numpy as np
+ from scipy import sparse
+ from scipy.stats import rankdata
+ 
++from src.custom_prior import save_prior
++
++
++
++def reverse_band(pc1_src, pc1_tgt, band):
++    u = (rankdata(pc1_src) - 1) / (len(pc1_src) - 1)          # source rank in [0, 1]
++    w = (rankdata(pc1_tgt) - 1) / (len(pc1_tgt) - 1)          # target rank in [0, 1]
++    order = np.argsort(1 - w)
++    tw = (1 - w)[order]
++    r_idx, c_idx = [], []
++    for s_, us in enumerate(u):                               # targets with |u_s - (1 - w)| < band
++        lo, hi = np.searchsorted(tw, us - band), np.searchsorted(tw, us + band)
++        r_idx.append(np.full(hi - lo, s_))
++        c_idx.append(order[lo:hi])
++    r_idx, c_idx = np.concatenate(r_idx), np.concatenate(c_idx)
++    return sparse.csr_matrix((np.ones(len(r_idx), np.float32), (r_idx, c_idx)), shape=(len(u), len(w)))
+ 
+ 
+ def main():
+     ap = argparse.ArgumentParser()
+     ap.add_argument("--h5ad", required=True)
+     ap.add_argument("--out", default="priors")
+-    ap.add_argument("--pair", default=None, help="'i-j' time indices; default first->last")
++    ap.add_argument("--pairs", default="all", help="'all' = every consecutive pair + first->last, or e.g. '0-1,0-2'")
+     ap.add_argument("--representation", default="pca")
+     ap.add_argument("--band", type=float, default=0.05, help="half-width of the reversed-rank band")
+     args = ap.parse_args()
+ 
+     a = ad.read_h5ad(args.h5ad)
+     days = sorted(a.obs["day"].unique())
++    T = len(days)
+     rows = [np.where((a.obs["day"] == d).values)[0] for d in days]
+-    i, j = (0, len(days) - 1) if args.pair is None else tuple(int(x) for x in args.pair.split("-"))
+-
++    ids = {k: a.obs_names[r].astype(str).values for k, r in enumerate(rows)}
++    if args.pairs == "all":
++        pairs = [(k, k + 1) for k in range(T - 1)] + ([(0, T - 1)] if T > 2 else [])
++    else:
++        pairs = [tuple(int(x) for x in p.split("-")) for p in args.pairs.split(",")]
+     pc1 = np.asarray(a.obsm[f"X_{args.representation}"])[:, 0]
+-    u = (rankdata(pc1[rows[i]]) - 1) / (len(rows[i]) - 1)          # source rank in [0, 1]
+-    w = (rankdata(pc1[rows[j]]) - 1) / (len(rows[j]) - 1)          # target rank in [0, 1]
+-    order = np.argsort(1 - w)
+-    tw = (1 - w)[order]
+-    r_idx, c_idx = [], []
+-    for s, us in enumerate(u):                                     # targets with |u_s - (1 - w)| < band
+-        lo, hi = np.searchsorted(tw, us - args.band), np.searchsorted(tw, us + args.band)
+-        r_idx.append(np.full(hi - lo, s))
+-        c_idx.append(order[lo:hi])
+-    r_idx, c_idx = np.concatenate(r_idx), np.concatenate(c_idx)
+-    Q = sparse.csr_matrix((np.ones(len(r_idx), np.float32), (r_idx, c_idx)), shape=(len(rows[i]), len(rows[j])))
+-    os.makedirs(args.out, exist_ok=True)
+-    out = os.path.join(args.out, "reverse_pc1.npz")
+-    sparse.save_npz(out, Q)
+-    print(f"pair {i}->{j} (days {days[i]} -> {days[j]}): wrote {out}, shape {Q.shape}, "
+-          f"{Q.nnz / Q.shape[0]:.0f} preferred targets per source cell")
++
++    for i, j in pairs:
++        save_prior(os.path.join(args.out, "uniform"), "uniform", i, j, cell_ids_by_time=ids, days=days,
++                   description="uniform (neutral) prior")
++        Q = reverse_band(pc1[rows[i]], pc1[rows[j]], args.band)
++        save_prior(os.path.join(args.out, "reverse_pc1"), Q, i, j, cell_ids_by_time=ids, days=days,
++                   description=f"reverse PC1 ranking, band={args.band}")
++        print(f"pair {i}->{j} (days {days[i]:g} -> {days[j]:g}): reverse_pc1 shape {Q.shape}, "
++              f"{Q.nnz / Q.shape[0]:.0f} preferred targets per source cell")
++    print(f"wrote {args.out}/uniform and {args.out}/reverse_pc1")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/shell_scripts_cluster/larry_compare.sh b/shell_scripts_cluster/larry_compare.sh
+new file mode 100644
+index 0000000..2cf9f37
+--- /dev/null
++++ b/shell_scripts_cluster/larry_compare.sh
+@@ -0,0 +1,17 @@
++#!/usr/bin/env bash
++#SBATCH --job-name=larry_compare
++#SBATCH --output=larry_compare_%j.out
++#SBATCH --error=larry_compare_%j.err
++#SBATCH --time=00:30:00
++#SBATCH --cpus-per-task=2
++#SBATCH --mem=16G
++# Compare every method in results/ against the no_prior baseline, model by model -> results/_comparison/
++# Submit from the repo root:  sbatch shell_scripts_cluster/larry_compare.sh
++
++export PYTHONNOUSERSITE=1
++source /n/fs/ragr-research/users/ky8418/miniconda3/etc/profile.d/conda.sh
++conda activate rnavelo
++set -euo pipefail
++cd "${SLURM_SUBMIT_DIR:-$PWD}"
++
++python validation/compare_methods.py --results results --baseline no_prior
+diff --git a/shell_scripts_cluster/larry_method.sh b/shell_scripts_cluster/larry_method.sh
+new file mode 100644
+index 0000000..0c3d2d9
+--- /dev/null
++++ b/shell_scripts_cluster/larry_method.sh
+@@ -0,0 +1,27 @@
++#!/usr/bin/env bash
++#SBATCH --job-name=larry_method
++#SBATCH --output=larry_method_%x_%j.out
++#SBATCH --error=larry_method_%x_%j.err
++#SBATCH --time=08:00:00
++#SBATCH --cpus-per-task=4
++#SBATCH --mem=32G
++##SBATCH --gres=gpu:1                    # optional; the MLP is small and fine on CPU
++# Train + evaluate all four models (2-4, 4-6, 2-6_interp4, 2-4-6) for ONE matrix method -> results/<method>/<model>/
++# Submit from the repo root:
++#   sbatch -J no_prior    shell_scripts_cluster/larry_method.sh no_prior
++#   sbatch -J reverse_pc1 shell_scripts_cluster/larry_method.sh reverse_pc1 priors/reverse_pc1
++# Extra arguments after the prior folder go to validation/run_method.py (e.g. --prior_power 3, --models 2-4,4-6).
++# Already trained / evaluated models are skipped, so resubmitting after a timeout picks up where it stopped.
++
++export PYTHONNOUSERSITE=1
++source /n/fs/ragr-research/users/ky8418/miniconda3/etc/profile.d/conda.sh
++conda activate rnavelo
++set -euo pipefail
++cd "${SLURM_SUBMIT_DIR:-$PWD}"
++
++METHOD="${1:?usage: larry_method.sh METHOD [PRIOR_DIR] [extra run_method.py args]}"
++shift
++PRIOR=()
++if [ $# -gt 0 ] && [[ "$1" != --* ]]; then PRIOR=(--prior_dir "$1"); shift; fi
++
++python validation/run_method.py --method "$METHOD" ${PRIOR[@]+"${PRIOR[@]}"} --results results "$@"
+diff --git a/shell_scripts_cluster/larry_test_prior.sh b/shell_scripts_cluster/larry_test_prior.sh
+index 9b21cb3..90e3ed4 100644
+--- a/shell_scripts_cluster/larry_test_prior.sh
++++ b/shell_scripts_cluster/larry_test_prior.sh
+@@ -7,7 +7,7 @@
+ #SBATCH --mem=32G
+ # Sanity test of the custom-prior hook on LARRY (interpolation: train on day 2 & 6, hold out day 4).
+ #   1) convert the scVelo output into ContextFlow's input
+-#   2) write a test prior matrix for day 2 -> day 6: reverse_pc1 (nonsense on purpose); 'uniform' needs no file
++#   2) write test prior folders (all day pairs): uniform (neutral) and reverse_pc1 (nonsense on purpose)
+ #   3) coupling check: does the OT plan follow each prior? (seconds)
+ #   4) train three models: no prior, uniform prior, reverse_pc1 prior
+ #   5) endpoint check: do the trained flows follow the prior?
+@@ -26,12 +26,12 @@ OUT=experiment_figures/prior_test
+ python datasets/prepare_larry.py --input "$VELO_H5AD" --output "$H5AD"
+ python make_test_priors.py --h5ad "$H5AD" --out priors
+ python check_prior_obedience.py --h5ad "$H5AD" --config train_configs/larry/larry_REOT_custom.json \
+-    --prior uniform priors/reverse_pc1.npz --powers 1,5
++    --prior priors/uniform priors/reverse_pc1 --powers 1,5
+ 
+ COMMON=(--config_dir train_configs/larry --h5ad_path "$H5AD" --interpolation True --train_idx 0 2 --test_idx 1 --fig_root "$OUT")
+ python main.py "${COMMON[@]}" --train_config larry_EOT         --new_experiment no_prior
+ python main.py "${COMMON[@]}" --train_config larry_REOT_custom --new_experiment uniform_prior --prior_matrix uniform
+-python main.py "${COMMON[@]}" --train_config larry_REOT_custom --new_experiment reverse_prior --prior_matrix priors/reverse_pc1.npz
++python main.py "${COMMON[@]}" --train_config larry_REOT_custom --new_experiment reverse_prior --custom_prior_dir priors/reverse_pc1
+ 
+-python check_prior_obedience.py --h5ad "$H5AD" --prior priors/reverse_pc1.npz \
++python check_prior_obedience.py --h5ad "$H5AD" --prior priors/reverse_pc1 \
+     --run_dirs $(dirname $(find "$OUT" -name trajectory_points.npz | sort))
+diff --git a/validation/compare_methods.py b/validation/compare_methods.py
+new file mode 100644
+index 0000000..160b313
+--- /dev/null
++++ b/validation/compare_methods.py
+@@ -0,0 +1,63 @@
++#!/usr/bin/env python
++"""
++Compare every matrix method against the baseline method, model by model.
++
++Finds  <results>/<method>/<model>/validation/summary.json  (written by run_method.py / evaluate_run.py).
++For each model (2-4, 4-6, 2-6_interp4, 2-4-6), the methods that have it are compared with the baseline
++method (default: no_prior) using validation/compare_runs.py:
++
++  <results>/_comparison/<model>/distributions.png      distance distributions, every method
++  <results>/_comparison/<model>/scatter_<method>.png   per cell: x = baseline, y = method, y = x line
++  <results>/_comparison/<model>/comparison.csv
++  <results>/_comparison/all_models.csv                 everything in one table (also printed)
++
++Usage:
++  python validation/compare_methods.py --results results --baseline no_prior
++"""
++import argparse
++import glob
++import os
++import sys
++
++import pandas as pd
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++from compare_runs import compare  # noqa: E402
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--results", default="results")
++    ap.add_argument("--baseline", default="no_prior")
++    ap.add_argument("--methods", default=None, help="comma list to include (default: all found)")
++    args = ap.parse_args()
++
++    found = {}
++    for path in sorted(glob.glob(os.path.join(args.results, "*", "*", "validation", "summary.json"))):
++        method = path.split(os.sep)[-4]
++        model = path.split(os.sep)[-3]
++        if method.startswith("_") or (args.methods and method not in args.methods.split(",")):
++            continue
++        found.setdefault(model, {})[method] = os.path.dirname(path)
++    if not found:
++        raise SystemExit(f"no evaluated runs under {args.results}/<method>/<model>/validation/")
++
++    tables = []
++    out_root = os.path.join(args.results, "_comparison")
++    for model, methods in sorted(found.items()):
++        if args.baseline in methods:
++            order = [args.baseline] + sorted(m for m in methods if m != args.baseline)
++        else:
++            order = sorted(methods)
++            print(f"\n!! baseline '{args.baseline}' missing for model {model}; using '{order[0]}' as baseline")
++        print(f"\n===== model {model}: {', '.join(order)} =====")
++        t = compare([(m, methods[m]) for m in order], os.path.join(out_root, model), title_prefix=f"[{model}] ")
++        t.insert(0, "model", model)
++        tables.append(t)
++    allt = pd.concat(tables, ignore_index=True)
++    allt.to_csv(os.path.join(out_root, "all_models.csv"), index=False)
++    print(f"\nwrote {out_root}/all_models.csv and one folder per model in {out_root}/")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/validation/compare_runs.py b/validation/compare_runs.py
+new file mode 100644
+index 0000000..57f630f
+--- /dev/null
++++ b/validation/compare_runs.py
+@@ -0,0 +1,149 @@
++#!/usr/bin/env python
++"""
++Compare evaluated runs (output folders of validation/evaluate_run.py). The FIRST --run is the baseline
++(e.g. no prior); every other run is compared with it.
++
++Writes to --out:
++  distributions.png        per pair (rows) and metric (columns): histograms of d_mean / d_nearest for every run,
++                           dashed line at each run's mean
++  scatter_<run>.png        per non-baseline run: each dot is one earlier-day cell; x = its distance under the
++                           baseline, y = under this run. Below the y = x line = this run put the cell CLOSER to
++                           its clone. Title gives % of cells closer / farther (changes under 0.1% of the typical
++                           distance count as unchanged: numerical noise) and the mean change.
++  comparison.csv           per pair and run: mean d_mean, mean d_nearest, W2 exact, % closer / farther / unchanged
++
++Usage:
++  python validation/compare_runs.py \
++      --run no_prior=experiment_figures/.../no_prior/larry_EOT/validation \
++      --run uniform=experiment_figures/.../uniform_prior/larry_REOT_custom/validation \
++      --run reverse_pc1=experiment_figures/.../reverse_prior/larry_REOT_custom/validation \
++      --out experiment_figures/prior_test/comparison
++"""
++import argparse
++import json
++import os
++
++import matplotlib
++
++matplotlib.use("Agg")
++import matplotlib.pyplot as plt
++import numpy as np
++import pandas as pd
++
++RUN_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#8a63d2"]   # fixed order, one per run
++TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
++METRICS = [("d_mean", "Distance to clone-mates' mean"), ("d_nearest", "Distance to nearest clone-mate")]
++
++
++def style(ax):
++    ax.grid(color=GRID, lw=0.8)
++    ax.set_axisbelow(True)
++    ax.spines[["top", "right"]].set_visible(False)
++
++
++def compare(run_specs, out, title_prefix=""):
++    """run_specs: list of (name, validation_folder); the first is the baseline. Returns the comparison table."""
++    os.makedirs(out, exist_ok=True)
++    plt.rcParams.update({"font.size": 10, "axes.edgecolor": GRID, "axes.labelcolor": TEXT2,
++                         "xtick.color": TEXT2, "ytick.color": TEXT2, "axes.titlecolor": TEXT})
++
++    runs = []
++    for name, path in run_specs:
++        runs.append((name, pd.read_csv(os.path.join(path, "lineage_cells.csv")),
++                     json.load(open(os.path.join(path, "summary.json")))["pairs"]))
++    base_name, base_cells, _ = runs[0]
++    pairs = list(dict.fromkeys(base_cells["pair"]))
++
++    # ---- distributions ----
++    fig, axes = plt.subplots(len(pairs), 2, figsize=(11, 3.2 * len(pairs)), squeeze=False)
++    for r, pair in enumerate(pairs):
++        for c, (m, label) in enumerate(METRICS):
++            ax = axes[r][c]
++            allv = np.concatenate([cells.loc[cells["pair"] == pair, m].values for _, cells, _ in runs])
++            bins = np.linspace(0, np.percentile(allv, 99.5), 60)
++            for k, (name, cells, _) in enumerate(runs):
++                v = cells.loc[cells["pair"] == pair, m].values
++                ax.hist(v, bins=bins, histtype="step", lw=2, color=RUN_COLORS[k], density=True,
++                        label=f"{name} (mean {v.mean():.2f})")
++                ax.axvline(v.mean(), color=RUN_COLORS[k], lw=1.5, ls="--")
++            ptype = runs[0][2][pair].get("pair_type", "")
++            ax.set_title(f"Day {pair.replace('->', ' → ')} [{ptype}]: {label.lower()}", loc="left", fontsize=11)
++            ax.set_xlabel(f"{label} (PCA units)")
++            ax.set_ylabel("Density")
++            ax.legend(frameon=False, fontsize=8)
++            style(ax)
++    fig.suptitle(f"{title_prefix}Flowed cells vs their clone-mates (lower = closer to where the clone actually is)",
++                 x=0.01, ha="left", fontsize=12, color=TEXT)
++    fig.tight_layout(rect=(0, 0, 1, 0.97))
++    fig.savefig(os.path.join(out, "distributions.png"), dpi=150, facecolor="white")
++    plt.close(fig)
++
++    # ---- scatter vs baseline + table ----
++    table = []
++    for k, (name, cells, summ) in enumerate(runs):
++        row_base = {"run": name}
++        if k > 0:
++            fig, axes = plt.subplots(len(pairs), 2, figsize=(9, 4.2 * len(pairs)), squeeze=False)
++        for r, pair in enumerate(pairs):
++            s = summ[pair]
++            entry = {**row_base, "pair": pair, "pair_type": s.get("pair_type", ""),
++                     "mean_d_mean": s["mean_d_mean"], "mean_d_nearest": s["mean_d_nearest"],
++                     "w2_exact": s["w2_exact"], "w2_sliced": s["w2_sliced"]}
++            if k > 0:
++                j = base_cells[base_cells["pair"] == pair].merge(cells[cells["pair"] == pair], on="cell_id",
++                                                                    suffixes=("_base", "_run"))
++                for c, (m, label) in enumerate(METRICS):
++                    x, y = j[f"{m}_base"].values, j[f"{m}_run"].values
++                    # changes smaller than 0.1% of the typical distance are numerical noise (ODE solver / float32):
++                    # identical models differ by ~1e-4 relative, real prior effects are orders of magnitude larger
++                    tol = 1e-3 * np.median(x)
++                    improved, worse = float(np.mean(y < x - tol)), float(np.mean(y > x + tol))
++                    entry[f"pct_improved_{m}"] = 100 * improved
++                    entry[f"pct_worse_{m}"] = 100 * worse
++                    entry[f"pct_unchanged_{m}"] = 100 * (1 - improved - worse)
++                    entry[f"mean_change_{m}"] = float(np.mean(y - x))
++                    ax = axes[r][c]
++                    lim = [0, np.percentile(np.concatenate([x, y]), 99.5)]
++                    ax.plot(lim, lim, color="#8a8a8a", lw=1.2, zorder=1)
++                    ax.scatter(x, y, s=4, lw=0, alpha=min(0.5, 800 / len(x)), color=RUN_COLORS[k], rasterized=True,
++                               zorder=2)
++                    ax.set_xlim(lim)
++                    ax.set_ylim(lim)
++                    ax.set_aspect("equal")
++                    ax.set_title(f"Day {pair.replace('->', ' → ')}: {improved:.0%} closer, {worse:.0%} farther\n"
++                                 f"mean change {np.mean(y - x):+.3f}", loc="left", fontsize=10)
++                    ax.set_xlabel(f"{base_name}: {label.lower()}")
++                    ax.set_ylabel(f"{name}: {label.lower()}")
++                    style(ax)
++            table.append(entry)
++        if k > 0:
++            fig.suptitle(f"{title_prefix}{name} vs {base_name}, per cell (below the line = closer to its clone under {name})",
++                         x=0.01, ha="left", fontsize=11, color=TEXT)
++            fig.tight_layout(rect=(0, 0, 1, 0.97))
++            fig.savefig(os.path.join(out, f"scatter_{name}.png"), dpi=150, facecolor="white")
++            plt.close(fig)
++
++    t = pd.DataFrame(table)
++    t.to_csv(os.path.join(out, "comparison.csv"), index=False)
++    cols = ["pair", "pair_type", "run", "mean_d_mean", "mean_d_nearest", "w2_exact"] + \
++           [c for c in t.columns if c.startswith("pct_improved") or c.startswith("pct_worse")]
++    print(t[cols].sort_values(["pair", "run"], key=lambda s: s.map({p: i for i, p in enumerate(pairs)})
++                              if s.name == "pair" else s.map({n: i for i, (n, _, _) in enumerate(runs)}))
++          .round(3).to_string(index=False))
++    held = [p for p in pairs if runs[0][2][p].get("pair_type") == "interpolated"]
++    if held:
++        print(f"(interpolated pair: {', '.join(held)} -> its W2 is the interpolation score)")
++    print(f"wrote {out}/distributions.png, scatter_<run>.png, comparison.csv")
++    return t
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--run", action="append", required=True, help="NAME=path/to/validation_folder (first = baseline)")
++    ap.add_argument("--out", required=True)
++    args = ap.parse_args()
++    compare([tuple(spec.split("=", 1)) for spec in args.run], args.out)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/validation/evaluate_run.py b/validation/evaluate_run.py
+new file mode 100644
+index 0000000..98541c6
+--- /dev/null
++++ b/validation/evaluate_run.py
+@@ -0,0 +1,172 @@
++#!/usr/bin/env python
++"""
++Evaluate ONE trained ContextFlow run against LARRY lineage barcodes.
++
++The run's model (neural_ode_model.pth) is reloaded and real cells are flowed from an earlier time point to a
++later one. Time is the day index used in training (sorted unique obs['day']: LARRY day 2 = 0, day 4 = 1,
++day 6 = 2). Pairs are chosen from what the model trained on (params_used.json), unless --pairs is given:
++  trained       each consecutive training pair             (2->4 model: 2->4;  2+4+6 model: 2->4 and 4->6)
++  full_flow     first -> last training day, if > 2 days     (2+4+6 model: 2->6)
++  interpolated  first training day -> each held-out day in between, scored against the REAL held-out cells
++                (2->6 model with day 4 held out: 2->4)
++For each pair, in the 30-PC space the model was trained in:
++
++  d_mean      for every earlier-day cell with >= 1 clone-mate at the later day: distance from its flowed
++              position to the MEAN position of its clone-mates at the later day
++  d_nearest   distance from its flowed position to its NEAREST clone-mate at the later day
++  w2_exact    exact 2-Wasserstein distance between ALL flowed earlier-day cells and ALL real later-day cells
++              (optimal transport with squared Euclidean cost; subsampled to --max_w2_source / --max_w2_target
++              cells for memory, with a fixed seed). On an "interpolated" pair this is the interpolation score.
++  w2_sliced   ContextFlow's own sliced approximation, for reference
++
++Outputs in <run_dir>/validation/ (or --out):
++  lineage_cells.csv   one row per (pair, cell): pair_type, cell_id, n_mates, d_mean, d_nearest
++  summary.json        per pair: pair_type, means/medians, w2_exact, w2_sliced, cell counts
++  flowed_<pair>.npz   flowed positions of all earlier-day cells (cell_ids, start, end)
++
++Usage (from the repo root):
++  python validation/evaluate_run.py --h5ad datasets/h5ad_processed_datasets/LARRY_velocity.h5ad \
++      --run_dir experiment_figures/prior_test/use_all_data_False_LARRY/no_prior/larry_EOT
++"""
++import argparse
++import json
++import os
++import sys
++
++import anndata as ad
++import numpy as np
++import ot
++import pandas as pd
++import torch
++from scipy import sparse
++from torchdyn.core import NeuralODE
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # repo root
++from src.ode_helper_functions import ConditionalODEVectorField                      # noqa: E402
++from torchcfm.models import MLP, GradModel, Graph_like_transformer                  # noqa: E402
++
++MODEL_REGISTRY = {"mlp": MLP, "graph_like_transformer": Graph_like_transformer, "gradmodel": GradModel}
++
++
++def parse_args():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--h5ad", required=True, help="the h5ad the run was trained on")
++    ap.add_argument("--run_dir", required=True, help="folder with neural_ode_model.pth and params_used.json")
++    ap.add_argument("--pairs", default=None, help="override automatic pairs, e.g. '0-1,1-2,0-2'")
++    ap.add_argument("--out", default=None, help="default: <run_dir>/validation")
++    ap.add_argument("--max_w2_source", type=int, default=5000)
++    ap.add_argument("--max_w2_target", type=int, default=10000)
++    ap.add_argument("--steps", type=int, default=100, help="ODE time points per pair (only the endpoint is used)")
++    ap.add_argument("--batch", type=int, default=4096, help="cells integrated at once")
++    ap.add_argument("--seed", type=int, default=0)
++    return ap.parse_args()
++
++
++def load_model(run_dir, dim, device):
++    params = json.load(open(os.path.join(run_dir, "params_used.json")))
++    if params.get("use_celltype_conditional", False):
++        raise SystemExit("celltype-conditional runs are not supported by this script")
++    model = MODEL_REGISTRY[params["cfm_model"].lower()](dim=dim, out_dim=dim, time_varying=params["time_varying"],
++                                                         w=params["w"]).to(device)
++    model.load_state_dict(torch.load(os.path.join(run_dir, "neural_ode_model.pth"), map_location=device))
++    model.eval()
++    node = NeuralODE(ConditionalODEVectorField(model, 0, dim), solver="dopri5", sensitivity="adjoint")
++    return node, params
++
++
++def flow(node, X, t0, t1, steps, batch, device):
++    out = np.empty_like(X, dtype=np.float32)
++    t_span = torch.linspace(float(t0), float(t1), steps)
++    with torch.no_grad():
++        for s in range(0, len(X), batch):
++            x = torch.from_numpy(X[s:s + batch]).float().to(device)
++            out[s:s + batch] = node.trajectory(x, t_span=t_span)[-1].cpu().numpy()
++    return out
++
++
++def exact_w2(A, B, rng, max_a, max_b):
++    a = A if len(A) <= max_a else A[rng.choice(len(A), max_a, replace=False)]
++    b = B if len(B) <= max_b else B[rng.choice(len(B), max_b, replace=False)]
++    M = ot.dist(a.astype(np.float64), b.astype(np.float64), metric="sqeuclidean")
++    cost = ot.emd2(np.full(len(a), 1 / len(a)), np.full(len(b), 1 / len(b)), M, numItermax=10_000_000)
++    return float(np.sqrt(cost)), len(a), len(b)
++
++
++def main():
++    args = parse_args()
++    device = "cuda" if torch.cuda.is_available() else "cpu"
++    rng = np.random.default_rng(args.seed)
++    out = args.out or os.path.join(args.run_dir, "validation")
++    os.makedirs(out, exist_ok=True)
++
++    a = ad.read_h5ad(args.h5ad)
++    days = sorted(a.obs["day"].unique())
++    rows = [np.where((a.obs["day"] == d).values)[0] for d in days]
++    rep = json.load(open(os.path.join(args.run_dir, "params_used.json")))["representation"]
++    X = np.asarray(a.obsm[f"X_{rep}"], dtype=np.float32)
++    node, params = load_model(args.run_dir, X.shape[1], device)
++    if "X_clone" not in a.obsm:
++        raise SystemExit("obsm['X_clone'] missing: lineage metrics need clone barcodes")
++    C = a.obsm["X_clone"]
++    C = ((sparse.csr_matrix(C) if not sparse.issparse(C) else C.tocsr()) > 0).astype(np.float32)
++    cli = params.get("cli", {})
++    train_idx = sorted(cli.get("train_idx") or range(len(days)))
++    held_out = sorted(cli.get("test_idx") or [])
++    if args.pairs:
++        pair_list = [(tuple(int(x) for x in p.split("-")), "manual") for p in args.pairs.split(",")]
++    else:
++        pair_list = [((a_, b_), "trained") for a_, b_ in zip(train_idx[:-1], train_idx[1:])]
++        if len(train_idx) > 2:
++            pair_list.append(((train_idx[0], train_idx[-1]), "full_flow"))
++        pair_list += [((train_idx[0], h), "interpolated") for h in held_out if train_idx[0] < h < train_idx[-1]]
++    print(f"run: {args.run_dir}\ndevice: {device}; days {[float(d) for d in days]} -> time index {list(range(len(days)))}; "
++          f"trained on {train_idx}, held out {held_out or 'none'}")
++
++    cell_rows, summary = [], {}
++    for (i, j), ptype in pair_list:
++        name = f"{days[i]:g}->{days[j]:g}"
++        r0, r1 = rows[i], rows[j]
++        end = flow(node, X[r0], i, j, args.steps, args.batch, device)
++        np.savez_compressed(os.path.join(out, f"flowed_{days[i]:g}_to_{days[j]:g}.npz"),
++                            cell_ids=a.obs_names[r0].astype(str).values, start=X[r0], end=end)
++
++        M = (C[r0] @ C[r1].T).tocsr()             # clone-mates of each earlier cell among later cells
++        M.data[:] = 1.0
++        n_mates = np.asarray(M.sum(1)).ravel().astype(int)
++        has = np.where(n_mates > 0)[0]
++        Xb = X[r1]
++        d_mean = np.empty(len(has))
++        d_near = np.empty(len(has))
++        for k, rr in enumerate(has):
++            mates = M.indices[M.indptr[rr]:M.indptr[rr + 1]]
++            diff = Xb[mates] - end[rr]
++            d = np.sqrt((diff ** 2).sum(1))
++            d_near[k] = d.min()
++            d_mean[k] = np.linalg.norm(Xb[mates].mean(0) - end[rr])
++        cell_rows.append(pd.DataFrame({"pair": name, "cell_id": a.obs_names[r0[has]].astype(str),
++                                       "n_mates": n_mates[has], "d_mean": d_mean, "d_nearest": d_near}))
++
++        w2, n_a, n_b = exact_w2(end, Xb, rng, args.max_w2_source, args.max_w2_target)
++        w2s = float(ot.sliced.sliced_wasserstein_distance(end, Xb, n_projections=200, p=2, seed=args.seed))
++        summary[name] = {
++            "time_indices": [i, j], "pair_type": ptype, "later_day_held_out": j in held_out,
++            "n_cells_with_clone_mates": int(len(has)), "n_earlier_cells": int(len(r0)),
++            "mean_d_mean": float(d_mean.mean()), "median_d_mean": float(np.median(d_mean)),
++            "mean_d_nearest": float(d_near.mean()), "median_d_nearest": float(np.median(d_near)),
++            "w2_exact": w2, "w2_exact_n_flowed": n_a, "w2_exact_n_real": n_b, "w2_sliced": w2s,
++        }
++        s = summary[name]
++        print(f"  {name} [{ptype}]: {len(has)} cells with clone-mates | "
++              f"mean d_mean {s['mean_d_mean']:.3f} | mean d_nearest {s['mean_d_nearest']:.3f} | "
++              f"W2 exact {w2:.3f} (sliced {w2s:.3f})")
++
++    cells = pd.concat(cell_rows, ignore_index=True)
++    cells.insert(1, "pair_type", cells["pair"].map({k: v["pair_type"] for k, v in summary.items()}))
++    cells.to_csv(os.path.join(out, "lineage_cells.csv"), index=False)
++    json.dump({"run_dir": os.path.abspath(args.run_dir), "h5ad": os.path.abspath(args.h5ad), "pairs": summary},
++              open(os.path.join(out, "summary.json"), "w"), indent=2)
++    print(f"wrote {out}/lineage_cells.csv and summary.json")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/validation/run_method.py b/validation/run_method.py
+new file mode 100644
+index 0000000..e28ab8e
+--- /dev/null
++++ b/validation/run_method.py
+@@ -0,0 +1,123 @@
++#!/usr/bin/env python
++"""
++Train and evaluate every model for ONE matrix method, into  <results>/<method>/<model>/ .
++
++Models (time index = position in sorted obs['day']; LARRY: day 2 = 0, day 4 = 1, day 6 = 2):
++  2-4            trains on days 2, 4            -> needs prior pair 0->1
++  4-6            trains on days 4, 6            -> needs prior pair 1->2
++  2-6_interp4    trains on days 2, 6, day 4 held out (interpolation) -> needs prior pair 0->2
++  2-4-6          trains on days 2, 4, 6         -> needs prior pairs 0->1 and 1->2
++Each model folder gets the trained model and ContextFlow's own outputs, then validation/ from evaluate_run.py.
++
++Matrix method = a prior folder written with src.custom_prior.save_prior (one matrix per time pair). A model
++whose pairs are missing from the folder is skipped with a message. Leave out --prior_dir for the no-prior
++baseline (run it once as its own method, e.g. --method no_prior).
++
++Standalone:
++  python validation/run_method.py --method reverse_pc1 --prior_dir priors/reverse_pc1
++  python validation/run_method.py --method no_prior
++From a matrix-building script: build the folder, then call run_method(...) from this module.
++
++Existing results are reused: a model with neural_ode_model.pth is not retrained, and one with
++validation/summary.json is not re-evaluated, unless --force.
++"""
++import argparse
++import json
++import os
++import subprocess
++import sys
++
++import anndata as ad
++
++REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++sys.path.insert(0, REPO)
++from src.custom_prior import CustomPrior  # noqa: E402
++
++# name template -> (train_idx, test_idx); names use day labels from the h5ad
++MODELS = {
++    "2-4": ([0, 1], []),
++    "4-6": ([1, 2], []),
++    "2-6_interp4": ([0, 2], [1]),
++    "2-4-6": ([0, 1, 2], []),
++}
++
++
++def model_name(key, days):
++    tr, te = MODELS[key]
++    name = "-".join(f"{days[i]:g}" for i in tr)
++    return name + "".join(f"_interp{days[i]:g}" for i in te)
++
++
++def run_method(method, prior_dir=None, h5ad="datasets/h5ad_processed_datasets/LARRY_velocity.h5ad",
++               results="results", models=None, prior_power=1.0, n_epochs=None, force=False,
++               config_dir="train_configs/larry", seed=0):
++    h5ad = os.path.abspath(h5ad)
++    prior_dir = os.path.abspath(prior_dir) if prior_dir else None
++    results = os.path.abspath(results)
++    config_dir = config_dir if os.path.isabs(config_dir) else os.path.join(REPO, config_dir)
++    a = ad.read_h5ad(h5ad, backed="r")
++    days = sorted(a.obs["day"].unique())
++    if len(days) != 3:
++        raise SystemExit(f"model set assumes 3 time points; found days {days}")
++    prior = CustomPrior(prior_dir) if prior_dir else None
++    mdir = os.path.join(results, method)
++    os.makedirs(mdir, exist_ok=True)
++    json.dump({"method": method, "prior_dir": os.path.abspath(prior_dir) if prior_dir else None,
++               "prior_power": prior_power, "description": prior.meta.get("description") if prior else "no prior",
++               "h5ad": os.path.abspath(h5ad)}, open(os.path.join(mdir, "method.json"), "w"), indent=2)
++
++    done = []
++    for key in (models or list(MODELS)):
++        tr, te = MODELS[key]
++        name = model_name(key, days)
++        out = os.path.join(mdir, name)
++        needed = list(zip(tr[:-1], tr[1:]))
++        if prior is not None and not all(prior.has_pair(i, j) for i, j in needed):
++            print(f"[{method}] skip {name}: prior has no matrix for {[f'{i}->{j}' for i, j in needed]}")
++            continue
++        if force or not os.path.exists(os.path.join(out, "neural_ode_model.pth")):
++            cmd = [sys.executable, os.path.join(REPO, "main.py"), "--config_dir", config_dir,
++                   "--h5ad_path", h5ad, "--interpolation", "True", "--out_dir", out, "--seed", str(seed),
++                   "--train_idx", *map(str, tr)]
++            if te:
++                cmd += ["--test_idx", *map(str, te)]
++            if prior is None:
++                cmd += ["--train_config", "larry_EOT"]
++            else:
++                cmd += ["--train_config", "larry_REOT_custom", "--custom_prior_dir", prior_dir,
++                        "--prior_power", str(prior_power)]
++            if n_epochs:
++                cmd += ["--n_epochs", str(n_epochs)]
++            print(f"[{method}] training {name}: {' '.join(cmd)}", flush=True)
++            subprocess.run(cmd, check=True, cwd=REPO)
++        else:
++            print(f"[{method}] {name}: model exists, not retraining")
++        if force or not os.path.exists(os.path.join(out, "validation", "summary.json")):
++            subprocess.run([sys.executable, os.path.join(REPO, "validation", "evaluate_run.py"),
++                            "--h5ad", h5ad, "--run_dir", out], check=True, cwd=REPO)
++        else:
++            print(f"[{method}] {name}: already evaluated")
++        done.append(name)
++    print(f"[{method}] done: {done} in {mdir}")
++    return done
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--method", required=True, help="folder name under --results (e.g. no_prior, reverse_pc1)")
++    ap.add_argument("--prior_dir", default=None, help="prior folder (save_prior); omit for the no-prior baseline")
++    ap.add_argument("--h5ad", default="datasets/h5ad_processed_datasets/LARRY_velocity.h5ad")
++    ap.add_argument("--results", default="results")
++    ap.add_argument("--models", default=None, help=f"comma list of {list(MODELS)} (default: all)")
++    ap.add_argument("--prior_power", type=float, default=1.0)
++    ap.add_argument("--n_epochs", type=int, default=None, help="override the config (e.g. for a quick test)")
++    ap.add_argument("--force", action="store_true", help="retrain and re-evaluate even if results exist")
++    ap.add_argument("--seed", type=int, default=0)
++    args = ap.parse_args()
++    run_method(args.method, args.prior_dir, args.h5ad, args.results,
++               args.models.split(",") if args.models else None, args.prior_power, args.n_epochs, args.force,
++               seed=args.seed)
++
++
++if __name__ == "__main__":
++    main()
