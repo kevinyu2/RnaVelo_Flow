@@ -6,7 +6,6 @@ import scanpy as sc
 import os
 import numpy as np
 import pandas as pd
-import squidpy as sq
 import os
 from sklearn.preprocessing import LabelEncoder
 

@@ -68,6 +68,9 @@ class OTPlanSampler:
         self.normalize_cost = normalize_cost
         self.warn = warn
         self.method = method
+        self.custom_prior = None      # set to a src.custom_prior.CustomPrior to use OT_reg_variation="custom"
+        self.n_plan_failures = 0      # minibatch plans that came back non-finite / empty and fell back to uniform
+        self.last_plan = None         # (pi, prior_ctx) of the most recent minibatch, for diagnostics
 
     def get_biological_map_prior(self, ct0, ct1):
         
@@ -162,7 +165,7 @@ class OTPlanSampler:
         
 
         
-    def get_map(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, method="exact", cc_index=None, params=None):
+    def get_map(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, method="exact", cc_index=None, params=None, prior_ctx=None):
         """Compute the OT plan (wrt squared Euclidean cost) between a source and a target
         minibatch.
 
@@ -179,12 +182,12 @@ class OTPlanSampler:
             represents the OT plan between minibatches
         """
 
-        lambda_= params['lambda_']
-        lambda_bio_prior= params['lambda_bio_prior']
-        cc_communication_type= params['cc_communication_type']
-        ot_cost_variation= params['OT_cost_variation']
-        ot_reg_variation= params['OT_reg_variation']
-        ot_reg_lambda= params['OT_reg_lambda']
+        lambda_= params.get('lambda_', 1.0)
+        lambda_bio_prior= params.get('lambda_bio_prior', 0)
+        cc_communication_type= params.get('cc_communication_type')
+        ot_cost_variation= params.get('OT_cost_variation', 'g')
+        ot_reg_variation= params.get('OT_reg_variation', 'entropic')
+        ot_reg_lambda= params.get('OT_reg_lambda')
 
         if 'g_normalize' in params:
             g_normalize= params['g_normalize']
@@ -216,21 +219,22 @@ class OTPlanSampler:
             x1 = x1.reshape(x1.shape[0], -1)
 
         gene_dist = torch.cdist(x0, x1)**2
-        microenvironment_dist = torch.cdist(mc0, mc1)**2
-        lr_dist = torch.cdist(lr0, lr1)**2
-        pair_dist = torch.cdist(p0, p1)**2
+        # context features are optional (None when the dataset has no spatial data)
+        microenvironment_dist = torch.cdist(mc0, mc1)**2 if mc0 is not None else None
+        lr_dist = torch.cdist(lr0, lr1)**2 if lr0 is not None else None
+        pair_dist = torch.cdist(p0, p1)**2 if p0 is not None else None
         
         # # the normalization is something I'm trying, earlier it wasn't the case so let's see if it works
         if g_normalize:
             gene_dist = gene_dist / gene_dist.max()
 
-        if mc_normalize:
+        if mc_normalize and microenvironment_dist is not None:
             microenvironment_dist = microenvironment_dist / microenvironment_dist.max()
         
-        if lr_normalize:
+        if lr_normalize and lr_dist is not None:
             lr_dist = lr_dist / lr_dist.max()
         
-        if p_normalize:
+        if p_normalize and pair_dist is not None:
             pair_dist = pair_dist / pair_dist.max()
 
 
@@ -259,7 +263,14 @@ class OTPlanSampler:
         
         # import pdb; pdb.set_trace()
 
-        if method == "sinkhorn_relative_entropy" and ot_reg_variation == 'relativeentropic_g+p': # working only spatial variation for now
+        if method == "sinkhorn_relative_entropy" and ot_reg_variation == 'custom':
+            # user-supplied prior (src/custom_prior.py): block of the full matrix for the cells in this minibatch
+            if self.custom_prior is None or prior_ctx is None:
+                raise ValueError("OT_reg_variation='custom' needs params['custom_prior_dir'] (and prior_ctx from get_batch)")
+            i, j = prior_ctx["pair"]
+            Q_prior = self.custom_prior.batch(i, j, prior_ctx["idx0"], prior_ctx["idx1"])
+            p = self.ot_fn(a=a, b=b, M=M.detach().cpu().numpy().astype(np.float64), Q_prior=Q_prior)
+        elif method == "sinkhorn_relative_entropy" and ot_reg_variation == 'relativeentropic_g+p': # working only spatial variation for now
             Q_prior = self.get_relative_entropy_prior(p0=p0, p1=p1, ot_reg_variation=ot_reg_variation)
             p = self.ot_fn(a=a, b=b, M=M.detach().cpu().numpy(), Q_prior=Q_prior)
         elif method == "sinkhorn_relative_entropy" and ot_reg_variation == 'relativeentropic_g+p+c':
@@ -276,14 +287,11 @@ class OTPlanSampler:
             p = self.ot_fn(a=a, b=b, M=M.detach().cpu().numpy(), Q_prior=Q_prior)
         else:
             p = self.ot_fn(a=a, b=b, M=M.detach().cpu().numpy())
-        if not np.all(np.isfinite(p)):
-            print("ERROR: p is not finite")
-            print(p)
-            print("Cost mean, max", M.mean(), M.max())
-            print(x0, x1)
-        if np.abs(p.sum()) < 1e-8:
-            if self.warn:
-                warnings.warn("Numerical errors in OT plan, reverting to uniform plan.")
+        if not np.all(np.isfinite(p)) or np.abs(p.sum()) < 1e-8:
+            self.n_plan_failures += 1
+            if self.warn and self.n_plan_failures <= 5:
+                warnings.warn(f"Numerical errors in OT plan (cost mean {float(M.mean()):.3g}, max {float(M.max()):.3g}); "
+                              "reverting to uniform plan. If this repeats, raise entropy_reg or set g_normalize.")
             p = np.ones_like(p) / p.size
 
         return p
@@ -312,7 +320,7 @@ class OTPlanSampler:
         )
         return np.divmod(choices, pi.shape[1])
 
-    def sample_plan(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, replace=True, method="exact", cc_index=None, params=None):
+    def sample_plan(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, replace=True, method="exact", cc_index=None, params=None, prior_ctx=None):
         r"""Compute the OT plan $\pi$ (wrt squared Euclidean cost) between a source and a target
         minibatch and draw source and target samples from pi $(x,z) \sim \pi$
 
@@ -333,7 +341,8 @@ class OTPlanSampler:
             represents the source minibatch drawn from $\pi$
         """
         
-        pi = self.get_map(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, method=method, cc_index=cc_index, params=params)
+        pi = self.get_map(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, method=method, cc_index=cc_index, params=params, prior_ctx=prior_ctx)
+        self.last_plan = (pi, prior_ctx)
         i, j = self.sample_map(pi, x0.shape[0], replace=replace)
         return x0[i], x1[j]
 

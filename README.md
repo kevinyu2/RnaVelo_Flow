@@ -131,3 +131,33 @@ Trained models and validation metrics are saved in directories named according t
 ## License
 
 [MIT License](LICENSE)
+---
+
+## Custom transition priors (RNA-velocity fork)
+
+Supply your own cell-to-cell prior matrix per time pair; training then uses relative-entropy OT toward it:
+each minibatch plan is `argmin <pi, M> + eps * KL(pi || Q^power)` (the matrix acts like adding `-eps*power*log Q`
+to the cost; scaling whole rows/columns of Q changes nothing).
+
+1. Build any non-negative `(n_i x n_j)` matrix: rows = cells of time i, columns = cells of time j, both in h5ad
+   order within each day (time index = position in the sorted unique `obs['day']`). Save it as a plain file:
+   `np.save("my_prior.npy", Q)` (dense) or `scipy.sparse.save_npz("my_prior.npz", Q)` (sparse).
+2. Train with `--train_config larry_REOT_custom --prior_matrix my_prior.npy` (`--prior_power` sets the strength;
+   `--prior_pair i-j` if it is not the first->last training pair). `--prior_matrix uniform` (all ones, no file)
+   reproduces the no-prior baseline `larry_EOT` exactly. For several time pairs at once, write a folder with
+   `src.custom_prior.save_prior` and pass `--custom_prior_dir` instead.
+3. Check it: `check_prior_obedience.py` (coupling check without training; endpoint check from
+   `trajectory_points.npz`, which every run now saves). End-to-end test on LARRY:
+   `sbatch shell_scripts_cluster/larry_test_prior.sh`.
+
+Fixes made in this fork (they affect any config):
+- minibatches were re-seeded every step (`np.random.seed(42)` inside `get_batch*`), so every training step saw
+  the same cells; now seeded once (`--seed`), old behaviour via `"legacy_fixed_batches": true`
+- interpolation runs integrated the ODE over `len(train)+len(test)-1` time units, so with `--train_idx 0 ...`
+  held-out times were evaluated at the wrong time; now `0..T-1`
+- live `pdb.set_trace()` calls in evaluation/batching (hang batch jobs) replaced by errors/messages
+- hardcoded `/Users/...` paths (classifier, configs) made optional/configurable; weighted Wasserstein is
+  skipped when no classifier exists; MMD/energy subsample real cells to 5,000 (O(n^2) memory)
+- spatial / microenvironment / LR features are optional (not needed for scRNA-only data)
+- vendored POT's compiled `emd_wrap` is gitignored; falls back to an installed `pot`
+- trajectories start from a random subset of time-0 cells (was the first 1000 rows)

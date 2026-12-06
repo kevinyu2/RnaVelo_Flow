@@ -271,7 +271,7 @@ class ExactOptimalTransportConditionalFlowMatcher(ConditionalFlowMatcher):
         super().__init__(sigma)
         self.ot_sampler = OTPlanSampler(method=ot_method, reg=entropy_reg)
 
-    def sample_location_and_conditional_flow(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, t=None, return_noise=False, cc_index=None,  params=None):
+    def sample_location_and_conditional_flow(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, t=None, return_noise=False, cc_index=None,  params=None, prior_ctx=None):
         r"""
         Compute the sample xt (drawn from N(t * x1 + (1 - t) * x0, sigma))
         and the conditional vector field ut(x1|x0) = x1 - x0, see Eq.(15) [1]
@@ -302,12 +302,9 @@ class ExactOptimalTransportConditionalFlowMatcher(ConditionalFlowMatcher):
         [1] Improving and Generalizing Flow-Based Generative Models with minibatch optimal transport, Preprint, Tong et al.
         """
 
-        lambda_= params['lambda_']
-        lambda_bio_prior= params['lambda_bio_prior']
         method= params['ot_method']
-        cc_communication_type= params['cc_communication_type']
 
-        x0, x1 = self.ot_sampler.sample_plan(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, method=method, cc_index=cc_index, params=params)
+        x0, x1 = self.ot_sampler.sample_plan(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, method=method, cc_index=cc_index, params=params, prior_ctx=prior_ctx)
 
         # if p0 is not None and p1 is not None and ct0 is not None and ct1 is not None:
         #     x0, x1 = self.ot_sampler.sample_plan(x0, x1, p0, p1, ct0, ct1, lambda_=lambda_, lambda_bio_prior=lambda_bio_prior, method=method, cc_communication_type= cc_communication_type, cc_index= cc_index)
@@ -318,17 +315,14 @@ class ExactOptimalTransportConditionalFlowMatcher(ConditionalFlowMatcher):
             
         return super().sample_location_and_conditional_flow(x0, x1, t, return_noise)
 
-    def sample_location_and_conditional_flow_interpolation(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, t=None, return_noise=False, cc_index=None,  params=None, t_start=None, t_end=None):
+    def sample_location_and_conditional_flow_interpolation(self, x0, x1, p0=None, p1=None, ct0=None, ct1=None, mc0=None, mc1=None, lr0=None, lr1=None, t=None, return_noise=False, cc_index=None,  params=None, t_start=None, t_end=None, prior_ctx=None):
         """
         ditto copy but interpolation; don't want to change the original function 
         """
 
-        lambda_= params['lambda_']
-        lambda_bio_prior= params['lambda_bio_prior']
         method= params['ot_method']
-        cc_communication_type= params['cc_communication_type']
 
-        x0, x1 = self.ot_sampler.sample_plan(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, method=method, cc_index=cc_index, params=params)
+        x0, x1 = self.ot_sampler.sample_plan(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, method=method, cc_index=cc_index, params=params, prior_ctx=prior_ctx)
 
             
         return super().sample_location_and_conditional_flow_interpolation(x0, x1, t, return_noise, t_start= t_start,t_end= t_end)

@@ -11,7 +11,12 @@ Exact solvers for the 1D Wasserstein distance using cvxopt
 import numpy as np
 import warnings
 
-from .emd_wrap import emd_1d_sorted
+try:
+    from .emd_wrap import emd_1d_sorted
+except ImportError:
+    # The compiled extension (emd_wrap*.so) is excluded by .gitignore upstream, so a fresh clone lacks it.
+    # Borrow it from an installed POT (pip install pot; vendored code is POT 0.9.4). Only exact OT uses it.
+    from ot.lp.emd_wrap import emd_1d_sorted
 from ..backend import get_backend
 from ..utils import list_to_array
 

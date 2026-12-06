@@ -173,7 +173,7 @@ def evaluate_next_step(node, X_input, device, steps=400, n_points=1500, plot_dis
             x0 = torch.tensor(x0_np[idx]).float().to(device)
             x1_true = torch.tensor(x1_np[idx]).float().to(device)
             t_span = torch.linspace(t, t+1, steps).to(device)
-            gt_labels_sampled = [gt_labels[t+1][i] for i in idx]
+            gt_labels_sampled = [gt_labels[t+1][i] for i in idx] if weighted_wasserstein_data is not None else None
             with torch.no_grad():
                 traj = node.trajectory(x0, t_span)
             x1_pred = traj[-1]
@@ -181,7 +181,10 @@ def evaluate_next_step(node, X_input, device, steps=400, n_points=1500, plot_dis
             mmd_value = compute_mmd_multi_rbf(x1_pred.cpu(), x1_true.cpu())
             # wasserstein_value = compute_wasserstein(x1_pred, x1_true)
             wasserstein_value = compute_wasserstein_nd(x1_pred, x1_true)
-            weighted_wasserstein_value, pred_label_names = compute_weighted_wasserstein(x1_pred, x1_true, clf_model, gt_labels_sampled, label_encoder)
+            if weighted_wasserstein_data is not None:
+                weighted_wasserstein_value, pred_label_names = compute_weighted_wasserstein(x1_pred, x1_true, clf_model, gt_labels_sampled, label_encoder)
+            else:
+                weighted_wasserstein_value, pred_label_names = float('nan'), None
             energy_value = compute_energy(x1_pred, x1_true)
             r2_value = compute_r2(x1_pred, x1_true)
             mmd_list.append(mmd_value)
@@ -202,13 +205,14 @@ def evaluate_next_step(node, X_input, device, steps=400, n_points=1500, plot_dis
                 plt.legend()
                 plt.tight_layout()
                 plt.show()
-        except:
-            import pdb; pdb.set_trace()
+        except Exception as e:
+            # upstream dropped into pdb here, which hangs batch jobs
+            print(f"evaluate_next_step failed at t={t}: {type(e).__name__}: {e}")
 
     return mmd_list, wasserstein_list, energy_list, r2_list, weighted_wasserstein_list, pred_celltype_names, gt_celltype_names
 
 
-def evaluate_IVP(trajectory, X_input, device, steps=400, n_points=1500, plot_distributions=False, weighted_wasserstein_data=None):
+def evaluate_IVP(trajectory, X_input, device, steps=400, n_points=1500, plot_distributions=False, weighted_wasserstein_data=None, max_true_cells=5000):
     mmd_list = []
     wasserstein_list = []
     energy_list = []
@@ -223,13 +227,22 @@ def evaluate_IVP(trajectory, X_input, device, steps=400, n_points=1500, plot_dis
     traj_eval_times = [int(i*(steps-1)/(n_times-1)) for i in range(n_times)]
     for t in range(n_times):
         x1_pred = trajectory[traj_eval_times[t]]
-        x1_true = torch.tensor(X_input[t]).float().to(device)
+        x_true_np = X_input[t]
+        keep = np.arange(len(x_true_np))
+        if len(x_true_np) > max_true_cells:
+            # pairwise metrics (MMD, energy) are O(n^2) in memory: ~30k LARRY day-6 cells would need ~7 GB
+            keep = np.sort(np.random.default_rng(t).choice(len(x_true_np), max_true_cells, replace=False))
+            x_true_np = x_true_np[keep]
+        x1_true = torch.tensor(x_true_np).float().to(device)
         if x1_pred.shape[1]> x1_true.shape[1]:
             x1_pred = x1_pred[:, :x1_true.shape[1]]
         mmd_value = compute_mmd_multi_rbf((x1_pred).cpu(), (x1_true).cpu())
         # wasserstein_value = compute_wasserstein(x1_pred, x1_true)
         wasserstein_value = compute_wasserstein_nd(x1_pred, x1_true)
-        weighted_wasserstein_value, pred_label_names = compute_weighted_wasserstein(x1_pred, x1_true, clf_model, gt_labels[t], label_encoder)
+        if weighted_wasserstein_data is not None:
+            weighted_wasserstein_value, pred_label_names = compute_weighted_wasserstein(x1_pred, x1_true, clf_model, [gt_labels[t][k] for k in keep], label_encoder)
+        else:
+            weighted_wasserstein_value, pred_label_names = float('nan'), None
         energy_value = compute_energy(x1_pred, x1_true)
         # r2_value = compute_r2(x1_pred, x1_true)
         mmd_list.append(mmd_value)
@@ -237,7 +250,7 @@ def evaluate_IVP(trajectory, X_input, device, steps=400, n_points=1500, plot_dis
         weighted_wasserstein_list.append(weighted_wasserstein_value)
         energy_list.append(energy_value)
         pred_celltype_names.append(pred_label_names)
-        gt_celltype_names.append(gt_labels[t])
+        gt_celltype_names.append(gt_labels[t] if weighted_wasserstein_data is not None else None)
         print (f"At t={t}: MMD={mmd_value:.4f}, Wasserstein={wasserstein_value:.4f}, "
                f"Energy={energy_value:.4f}, Weighted Wasserstein={weighted_wasserstein_value:.4f}")
         

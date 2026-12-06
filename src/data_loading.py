@@ -119,42 +119,50 @@ def process_data(scRNA, X_raw, cell_type_key='celltype', n_times=None, use_spati
         # Create boolean mask for cells from this day
         day_mask = scRNA.obs['day'] == day
         day_indices = np.where(day_mask)[0]
-        
-        if representation == "umap":
-            X_phate.append(scRNA.obsm["X_umap"][day_indices])
-        elif representation == "pca":
-            X_phate.append(scRNA.obsm["X_pca"][day_indices])
-            microenvironment_features.append(scRNA.obsm["local_mean_X_pca"][day_indices])
-            LR_features.append(scRNA.obsm["LR_pattern"][day_indices])
-        elif representation =="scvi":
-            X_phate.append(scRNA.obsm["X_scvi"][day_indices])
-            microenvironment_features.append(scRNA.obsm["local_mean_X_scvi"][day_indices])
-            LR_features.append(scRNA.obsm["LR_pattern"][day_indices])
+
+        rep = {"umap": "X_umap", "pca": "X_pca", "scvi": "X_scvi"}.get(representation, f"X_{representation}")
+        X_phate.append(np.asarray(scRNA.obsm[rep][day_indices]))
+        # Context features are optional: datasets without spatial data (e.g. LARRY) simply leave them out.
+        mc_key = f"local_mean_{rep}"
+        if mc_key in scRNA.obsm:
+            microenvironment_features.append(np.asarray(scRNA.obsm[mc_key][day_indices]))
+        if "LR_pattern" in scRNA.obsm:
+            LR_features.append(np.asarray(scRNA.obsm["LR_pattern"][day_indices]))
+        if "spatial" in scRNA.obsm:
+            Spatial.append(np.asarray(scRNA.obsm['spatial'][day_indices]))
 
         X_phate_conditional.append(encoded_labels[day_indices])
-        Spatial.append(scRNA.obsm['spatial'][day_indices])
         Celltype_list.append([all_celltypes[idx] for idx in day_indices])
 
-        print(f"Day {day}: {len(day_indices)} cells, X_raw[{i}]: {X_raw[i].shape}")
-        
+        print(f"Day {day}: {len(day_indices)} cells")
+
     return X_phate, X_phate_conditional, Spatial, Celltype_list, microenvironment_features, LR_features
 
-def get_batch(FM, X, X_conditional, batch_size, n_times, return_noise=False, Spatial=[], Celltype_list=[], microenvironment_features=[], LR_features=[], device=None, params=None):
-    """Construct a batch with point sfrom each timepoint pair"""
+def get_batch(FM, X, X_conditional, batch_size, n_times, return_noise=False, Spatial=[], Celltype_list=[], microenvironment_features=[], LR_features=[], device=None, params=None, day_index=None):
+    """Construct a batch with point sfrom each timepoint pair
+
+    day_index: original time-point index of each entry of X (X may be a subset of the days);
+               used to look up custom priors. Defaults to range(len(X)).
+    """
     ts = []
     xts = []
     xts_conditional=[]
     uts = []
     noises = []
-    np.random.seed(42)
+    # Upstream reseeded here on EVERY call (np.random.seed(42)), which made every training step draw the
+    # identical minibatch. Seed once in main.py instead; set params["legacy_fixed_batches"]=true to restore.
+    if params is not None and params.get("legacy_fixed_batches", False):
+        np.random.seed(42)
+    if day_index is None:
+        day_index = list(range(len(X)))
  
     for t_start in range(n_times - 1):
 
         try:
             b0= np.random.randint(X[t_start].shape[0], size=batch_size)
             b1= np.random.randint(X[t_start+1].shape[0], size=batch_size)
-        except:
-            import pdb; pdb.set_trace()
+        except Exception as e:
+            raise RuntimeError(f"cannot sample a minibatch for time pair starting at {t_start}: {e}")
 
 
         # import pdb; pdb.set_trace()
@@ -207,7 +215,8 @@ def get_batch(FM, X, X_conditional, batch_size, n_times, return_noise=False, Spa
             )
             noises.append(eps)
         else:
-            t, xt, ut = FM.sample_location_and_conditional_flow(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, return_noise=return_noise, cc_index=t_start, params=params)
+            prior_ctx = {"pair": (day_index[t_start], day_index[t_start + 1]), "idx0": b0, "idx1": b1}
+            t, xt, ut = FM.sample_location_and_conditional_flow(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, return_noise=return_noise, cc_index=t_start, params=params, prior_ctx=prior_ctx)
         ts.append(t + t_start)
         xts.append(xt)
         uts.append(ut)
@@ -234,7 +243,9 @@ def get_batch_interpolation(FM, X, X_conditional, batch_size, n_times, return_no
     xts_conditional=[]
     uts = []
     noises = []
-    np.random.seed(42)
+    # see get_batch: upstream reseeded on every call, freezing the minibatch across all training steps
+    if params is not None and params.get("legacy_fixed_batches", False):
+        np.random.seed(42)
 
     for i in range(len(train_idx) - 1):
         t_start = train_idx[i]
@@ -242,8 +253,8 @@ def get_batch_interpolation(FM, X, X_conditional, batch_size, n_times, return_no
         try:
             b0= np.random.randint(X[t_start].shape[0], size=batch_size)
             b1= np.random.randint(X[t_end].shape[0], size=batch_size)
-        except:
-            import pdb; pdb.set_trace()
+        except Exception as e:
+            raise RuntimeError(f"cannot sample a minibatch for time pair starting at {t_start}: {e}")
 
 
         # import pdb; pdb.set_trace()
@@ -296,7 +307,8 @@ def get_batch_interpolation(FM, X, X_conditional, batch_size, n_times, return_no
             )
             noises.append(eps)
         else:
-            t, xt, ut = FM.sample_location_and_conditional_flow_interpolation(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, return_noise=return_noise, cc_index=t_start, params=params, t_start=t_start, t_end=t_end)
+            prior_ctx = {"pair": (t_start, t_end), "idx0": b0, "idx1": b1}
+            t, xt, ut = FM.sample_location_and_conditional_flow_interpolation(x0, x1, p0, p1, ct0, ct1, mc0, mc1, lr0, lr1, return_noise=return_noise, cc_index=t_start, params=params, t_start=t_start, t_end=t_end, prior_ctx=prior_ctx)
         ts.append(t + t_start)
         xts.append(xt)
         uts.append(ut)

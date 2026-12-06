@@ -1,0 +1,21 @@
+{
+    "_comment": "Baseline for LARRY: entropic minibatch OT on gene-expression PCA, no prior. Cost is divided by the batch max (g_normalize), so entropy_reg is in units of the largest pairwise cost.",
+    "use_celltype_conditional": false,
+    "use_spatial": false,
+    "use_bio_prior": false,
+    "representation": "pca",
+    "OT_cost_variation": "g",
+    "OT_reg_variation": "entropic",
+    "ot_method": "sinkhorn",
+    "g_normalize": true,
+    "entropy_reg": 0.05,
+    "cfm_model": "MLP",
+    "batch_size": 256,
+    "sigma": 0.9,
+    "learning_rate": 1e-4,
+    "n_epochs": 10000,
+    "w": 64,
+    "time_varying": true,
+    "trajectory_steps": 400,
+    "n_traj": 2000
+}

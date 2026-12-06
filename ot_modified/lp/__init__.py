@@ -20,7 +20,12 @@ from .cvx import barycenter
 from .dmmot import dmmot_monge_1dgrid_loss, dmmot_monge_1dgrid_optimize
 
 # import compiled emd
-from .emd_wrap import emd_c, check_result, emd_1d_sorted
+try:
+    from .emd_wrap import emd_c, check_result, emd_1d_sorted
+except ImportError:
+    # The compiled extension (emd_wrap*.so) is excluded by .gitignore upstream, so a fresh clone lacks it.
+    # Borrow it from an installed POT (pip install pot; vendored code is POT 0.9.4). Only exact OT uses it.
+    from ot.lp.emd_wrap import emd_c, check_result, emd_1d_sorted
 from .solver_1d import (emd_1d, emd2_1d, wasserstein_1d,
                         binary_search_circle, wasserstein_circle,
                         semidiscrete_wasserstein2_unif_circle)
