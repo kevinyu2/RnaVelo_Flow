@@ -1,0 +1,228 @@
+diff --git a/matrix_methods/__init__.py b/matrix_methods/__init__.py
+new file mode 100644
+index 0000000..f438ce4
+--- /dev/null
++++ b/matrix_methods/__init__.py
+@@ -0,0 +1 @@
++"""Matrix methods: each module builds a prior folder (one matrix per time pair) for validation/run_method.py."""
+diff --git a/matrix_methods/common.py b/matrix_methods/common.py
+new file mode 100644
+index 0000000..73263b2
+--- /dev/null
++++ b/matrix_methods/common.py
+@@ -0,0 +1,68 @@
++"""
++Shared helpers for matrix methods.
++
++A matrix method writes a prior folder (src.custom_prior.save_prior) with one non-negative matrix per time pair:
++rows = cells of the earlier time point, columns = cells of the later one, both in the training h5ad's order.
++validation/run_method.py then trains and evaluates every model that the folder's pairs support.
++"""
++import os
++import sys
++
++import anndata as ad
++import numpy as np
++from scipy import sparse
++
++REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
++if REPO not in sys.path:
++    sys.path.insert(0, REPO)
++from src.custom_prior import save_prior  # noqa: E402
++
++DEFAULT_H5AD = "datasets/h5ad_processed_datasets/LARRY_velocity.h5ad"
++DEFAULT_VELOCITY_H5AD = "../data/larry/velocity/larry_invitro_adata_sub_raw_velocity.h5ad"
++
++
++def load_cells(h5ad, representation="pca"):
++    """Training cells: returns (adata, days, rows_by_time, cell_ids_by_time, X)."""
++    a = ad.read_h5ad(h5ad)
++    days = sorted(a.obs["day"].unique())
++    rows = [np.where((a.obs["day"] == d).values)[0] for d in days]
++    ids = {k: a.obs_names[r].astype(str).values for k, r in enumerate(rows)}
++    X = np.asarray(a.obsm[f"X_{representation}"], dtype=np.float64)
++    return a, days, rows, ids, X
++
++
++def all_pairs(n_times):
++    """Every consecutive pair plus first -> last: what the four models (2-4, 4-6, 2-6_interp4, 2-4-6) need."""
++    return [(k, k + 1) for k in range(n_times - 1)] + ([(0, n_times - 1)] if n_times > 2 else [])
++
++
++def load_velocity_pca(velocity_h5ad, obs_names, n_pcs, kind="log"):
++    """Velocity of each training cell in the training PCA, read from the scVelo output (compute_velocity.py).
++
++    kind="log":   chain-rule ("log-corrected") projection: (v / (1 + Ms)) @ PCs. The PCA was fit on
++                  log(1 + expression) but velocity is d(expression)/dt, so each gene's velocity is divided by
++                  (1 + its smoothed expression) before projecting. Best direction in the clone checks.
++    kind="plain": v @ PCs, as stored in obsm['velocity_pca'].
++    Genes scVelo did not fit (NaN velocity) contribute 0.
++    """
++    v = ad.read_h5ad(velocity_h5ad)
++    missing = np.setdiff1d(np.asarray(obs_names, dtype=str), v.obs_names.astype(str))
++    if len(missing):
++        raise SystemExit(f"{len(missing)} training cells not in {velocity_h5ad} (e.g. {missing[:3]})")
++    v = v[np.asarray(obs_names, dtype=str)]
++    if kind == "plain":
++        return np.asarray(v.obsm["velocity_pca"][:, :n_pcs], dtype=np.float64)
++    V = np.nan_to_num(np.asarray(v.layers["velocity"], dtype=np.float64))
++    Ms = v.layers["Ms"]
++    Ms = Ms.toarray() if sparse.issparse(Ms) else np.asarray(Ms, dtype=np.float64)
++    return (V / (1.0 + Ms)) @ np.asarray(v.varm["PCs"][:, :n_pcs], dtype=np.float64)
++
++
++def save_method(out, pairs, build_fn, ids, days, description):
++    """build_fn(i, j) -> (n_i x n_j) non-negative matrix; saved for every pair into the prior folder `out`."""
++    for i, j in pairs:
++        Q = build_fn(i, j)
++        save_prior(out, Q, i, j, cell_ids_by_time=ids, days=days, description=description)
++        nbytes = Q.data.nbytes if sparse.issparse(Q) else Q.nbytes
++        print(f"  saved {days[i]:g}->{days[j]:g}: shape {Q.shape}, {nbytes / 1e9:.2f} GB", flush=True)
++    print(f"wrote prior folder {out}")
+diff --git a/matrix_methods/velocity_cosine.py b/matrix_methods/velocity_cosine.py
+new file mode 100644
+index 0000000..e221d68
+--- /dev/null
++++ b/matrix_methods/velocity_cosine.py
+@@ -0,0 +1,90 @@
++#!/usr/bin/env python
++"""
++Matrix method: velocity direction (cosine) prior.
++
++For a source cell i (position x_i, velocity v_i in the training PCA) and a target cell j at the later day:
++
++    Q_ij = exp( kappa * (cos(v_i, x_j - x_i) - 1) )
++
++Targets in the direction the cell is moving get weight 1, targets behind it exp(-2 kappa). Only the direction
++of velocity is used, never its magnitude (whose units are arbitrary). Inside ContextFlow the prior acts on the
++cost as  -eps * power * log Q, i.e. a bonus of  eps * power * kappa * cos  (eps = entropy_reg = 0.05 on a
++cost scaled to max 1), so kappa and --prior_power play the same role: build once with kappa = 1 and sweep the
++strength with run_method's --prior_power.
++
++Velocity: scVelo, log-corrected ("chain-rule") projection by default (see common.load_velocity_pca).
++Cells with no velocity (all-NaN genes) get a constant row, i.e. no preference.
++
++Writes a prior folder with every pair the four models need (2->4, 4->6, 2->6). Dense float32: the 4->6
++matrix is ~1.8 GB for LARRY.
++
++Usage (from the repo root):
++  python matrix_methods/velocity_cosine.py --out priors/velocity_cosine_scvelo
++  # optionally train + evaluate right away (sequential; on the cluster prefer one job per power):
++  python matrix_methods/velocity_cosine.py --out priors/velocity_cosine_scvelo --run_powers 1,3,10
++"""
++import argparse
++import os
++import sys
++
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
++from matrix_methods.common import (DEFAULT_H5AD, DEFAULT_VELOCITY_H5AD, all_pairs, load_cells,  # noqa: E402
++                                   load_velocity_pca, save_method)
++
++
++def cosine_prior(X0, V0, X1, kappa, chunk=1024):
++    """Q[i, j] = exp(kappa * (cos(V0[i], X1[j] - X0[i]) - 1)), float32, built in row chunks."""
++    vn = np.linalg.norm(V0, axis=1, keepdims=True)
++    vhat = np.divide(V0, vn, out=np.zeros_like(V0), where=vn > 0)
++    sq1 = (X1 ** 2).sum(1)
++    Q = np.empty((len(X0), len(X1)), dtype=np.float32)
++    for s in range(0, len(X0), chunk):
++        x, u = X0[s:s + chunk], vhat[s:s + chunk]
++        num = u @ X1.T - (u * x).sum(1, keepdims=True)                       # v_hat . (x_j - x_i)
++        d2 = (x ** 2).sum(1, keepdims=True) + sq1[None, :] - 2.0 * (x @ X1.T)
++        cos = num / np.sqrt(np.maximum(d2, 1e-12))
++        Q[s:s + chunk] = np.exp(kappa * (np.clip(cos, -1.0, 1.0) - 1.0))
++    return Q
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("--h5ad", default=DEFAULT_H5AD, help="training h5ad (datasets/prepare_larry.py output)")
++    ap.add_argument("--velocity_h5ad", default=DEFAULT_VELOCITY_H5AD, help="scVelo output (compute_velocity.py)")
++    ap.add_argument("--kind", default="log", choices=["log", "plain"], help="velocity projection into PCA")
++    ap.add_argument("--kappa", type=float, default=1.0)
++    ap.add_argument("--out", default="priors/velocity_cosine_scvelo")
++    ap.add_argument("--representation", default="pca")
++    ap.add_argument("--run_powers", default=None, help="e.g. '1,3,10': then train + evaluate one method per power")
++    ap.add_argument("--results", default="results")
++    args = ap.parse_args()
++
++    a, days, rows, ids, X = load_cells(args.h5ad, args.representation)
++    V = load_velocity_pca(args.velocity_h5ad, a.obs_names, X.shape[1], kind=args.kind)
++    print(f"cells {X.shape[0]}, PCs {X.shape[1]}, velocity '{args.kind}', "
++          f"{int((np.linalg.norm(V, axis=1) == 0).sum())} cells without velocity")
++
++    def build(i, j):
++        Q = cosine_prior(X[rows[i]], V[rows[i]], X[rows[j]], args.kappa)
++        # how directional is it? share of each row's weight on targets in front of the cell (cos > 0)
++        front = (Q > np.exp(-args.kappa)).astype(np.float32)
++        share = float(np.mean((Q * front).sum(1) / Q.sum(1)))
++        print(f"  {days[i]:g}->{days[j]:g}: on average {share:.0%} of a row's weight is on targets in front "
++              f"(cos > 0); {front.mean():.0%} of targets are in front", flush=True)
++        return Q
++
++    save_method(args.out, all_pairs(len(days)), build, ids, days,
++                description=f"velocity cosine prior: exp(kappa*(cos-1)), kappa={args.kappa}, "
++                            f"velocity={args.kind} projection, from {os.path.basename(args.velocity_h5ad)}")
++
++    if args.run_powers:
++        from validation.run_method import run_method
++        base = os.path.basename(os.path.normpath(args.out))
++        for p in args.run_powers.split(","):
++            run_method(f"{base}_p{p}", args.out, h5ad=args.h5ad, results=args.results, prior_power=float(p))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/shell_scripts_cluster/larry_build_matrix.sh b/shell_scripts_cluster/larry_build_matrix.sh
+new file mode 100644
+index 0000000..c1432c5
+--- /dev/null
++++ b/shell_scripts_cluster/larry_build_matrix.sh
+@@ -0,0 +1,21 @@
++#!/usr/bin/env bash
++#SBATCH --job-name=build_matrix
++#SBATCH --output=build_matrix_%x_%j.out
++#SBATCH --error=build_matrix_%x_%j.err
++#SBATCH --time=02:00:00
++#SBATCH --cpus-per-task=4
++#SBATCH --mem=64G
++# Build a prior folder with any matrix method in matrix_methods/.
++# Submit from the repo root:
++#   sbatch shell_scripts_cluster/larry_build_matrix.sh velocity_cosine --out priors/velocity_cosine_scvelo
++# Everything after the method name goes to matrix_methods/<method>.py.
++
++export PYTHONNOUSERSITE=1
++source /n/fs/ragr-research/users/ky8418/miniconda3/etc/profile.d/conda.sh
++conda activate rnavelo
++set -euo pipefail
++cd "${SLURM_SUBMIT_DIR:-$PWD}"
++
++METHOD="${1:?usage: larry_build_matrix.sh METHOD [args for matrix_methods/METHOD.py]}"
++shift
++python "matrix_methods/${METHOD}.py" "$@"
+diff --git a/shell_scripts_cluster/submit_velocity_cosine.sh b/shell_scripts_cluster/submit_velocity_cosine.sh
+new file mode 100644
+index 0000000..1f27c60
+--- /dev/null
++++ b/shell_scripts_cluster/submit_velocity_cosine.sh
+@@ -0,0 +1,18 @@
++#!/usr/bin/env bash
++# Run on the LOGIN node (bash, not sbatch), from the repo root:
++#   bash shell_scripts_cluster/submit_velocity_cosine.sh
++# 1) one job builds priors/velocity_cosine_scvelo (scVelo velocity, log-corrected, kappa = 1)
++# 2) once it succeeds, one job per strength trains + evaluates all four models:
++#      results/velocity_cosine_scvelo_p1, _p3, _p10
++# Afterwards (when those finish): sbatch shell_scripts_cluster/larry_compare.sh
++set -euo pipefail
++PRIOR=priors/velocity_cosine_scvelo
++POWERS="${POWERS:-1 3 10}"
++
++BUILD=$(sbatch --parsable -J velocity_cosine shell_scripts_cluster/larry_build_matrix.sh velocity_cosine --out "$PRIOR")
++echo "build job: $BUILD"
++for p in $POWERS; do
++  JOB=$(sbatch --parsable --dependency=afterok:"$BUILD" -J "velocity_cosine_p$p" \
++        shell_scripts_cluster/larry_method.sh "velocity_cosine_scvelo_p$p" "$PRIOR" --prior_power "$p")
++  echo "power $p: job $JOB (starts after $BUILD)"
++done
