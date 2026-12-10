@@ -30,7 +30,18 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-RUN_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#8a63d2"]   # fixed order, one per run
+# fixed order, one per run (baseline first). Beyond these, colors are drawn from a colormap so any number of
+# methods works; with that many lines, prefer --methods in compare_methods.py to compare a subset.
+RUN_COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#8a63d2",
+              "#1f9bb4", "#c0392b", "#7f8c8d", "#2ecc71", "#a0522d", "#34495e"]
+
+
+def run_color(k):
+    if k < len(RUN_COLORS):
+        return RUN_COLORS[k]
+    return matplotlib.colors.to_hex(plt.get_cmap("tab20")(k % 20))
+
+
 TEXT, TEXT2, GRID = "#191919", "#666666", "#e6e6e6"
 METRICS = [("d_mean", "Distance to clone-mates' mean"), ("d_nearest", "Distance to nearest clone-mate")]
 
@@ -63,9 +74,9 @@ def compare(run_specs, out, title_prefix=""):
             bins = np.linspace(0, np.percentile(allv, 99.5), 60)
             for k, (name, cells, _) in enumerate(runs):
                 v = cells.loc[cells["pair"] == pair, m].values
-                ax.hist(v, bins=bins, histtype="step", lw=2, color=RUN_COLORS[k], density=True,
+                ax.hist(v, bins=bins, histtype="step", lw=2, color=run_color(k), density=True,
                         label=f"{name} (mean {v.mean():.2f})")
-                ax.axvline(v.mean(), color=RUN_COLORS[k], lw=1.5, ls="--")
+                ax.axvline(v.mean(), color=run_color(k), lw=1.5, ls="--")
             ptype = runs[0][2][pair].get("pair_type", "")
             ax.set_title(f"Day {pair.replace('->', ' → ')} [{ptype}]: {label.lower()}", loc="left", fontsize=11)
             ax.set_xlabel(f"{label} (PCA units)")
@@ -105,7 +116,7 @@ def compare(run_specs, out, title_prefix=""):
                     ax = axes[r][c]
                     lim = [0, np.percentile(np.concatenate([x, y]), 99.5)]
                     ax.plot(lim, lim, color="#8a8a8a", lw=1.2, zorder=1)
-                    ax.scatter(x, y, s=4, lw=0, alpha=min(0.5, 800 / len(x)), color=RUN_COLORS[k], rasterized=True,
+                    ax.scatter(x, y, s=4, lw=0, alpha=min(0.5, 800 / len(x)), color=run_color(k), rasterized=True,
                                zorder=2)
                     ax.set_xlim(lim)
                     ax.set_ylim(lim)
