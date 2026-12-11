@@ -19,6 +19,9 @@ For each pair, in the 30-PC space the model was trained in:
               cells for memory, with a fixed seed). On an "interpolated" pair this is the interpolation score.
   w2_sliced   ContextFlow's own sliced approximation, for reference
 
+Baselines that are not ContextFlow models (moscot, TrajectoryNet) write their flowed positions themselves;
+pass that folder as --flowed_dir and the same pairs and metrics are computed from it.
+
 Outputs in <run_dir>/validation/ (or --out):
   lineage_cells.csv   one row per (pair, cell): pair_type, cell_id, n_mates, d_mean, d_nearest
   summary.json        per pair: pair_type, means/medians, w2_exact, w2_sliced, cell counts
@@ -59,6 +62,10 @@ def parse_args():
     ap.add_argument("--steps", type=int, default=100, help="ODE time points per pair (only the endpoint is used)")
     ap.add_argument("--batch", type=int, default=4096, help="cells integrated at once")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--flowed_dir", default=None,
+                    help="score precomputed positions instead of a ContextFlow model (baselines such as moscot): "
+                         "a folder of flowed_<a>_to_<b>.npz (cell_ids, start, end); pairs without a file are "
+                         "skipped. --run_dir still needs params_used.json (representation, cli.train_idx/test_idx)")
     return ap.parse_args()
 
 
@@ -104,7 +111,10 @@ def main():
     rows = [np.where((a.obs["day"] == d).values)[0] for d in days]
     rep = json.load(open(os.path.join(args.run_dir, "params_used.json")))["representation"]
     X = np.asarray(a.obsm[f"X_{rep}"], dtype=np.float32)
-    node, params = load_model(args.run_dir, X.shape[1], device)
+    if args.flowed_dir:
+        node, params = None, json.load(open(os.path.join(args.run_dir, "params_used.json")))
+    else:
+        node, params = load_model(args.run_dir, X.shape[1], device)
     if "X_clone" not in a.obsm:
         raise SystemExit("obsm['X_clone'] missing: lineage metrics need clone barcodes")
     C = a.obsm["X_clone"]
@@ -126,7 +136,17 @@ def main():
     for (i, j), ptype in pair_list:
         name = f"{days[i]:g}->{days[j]:g}"
         r0, r1 = rows[i], rows[j]
-        end = flow(node, X[r0], i, j, args.steps, args.batch, device)
+        if node is None:
+            f = os.path.join(args.flowed_dir, f"flowed_{days[i]:g}_to_{days[j]:g}.npz")
+            if not os.path.exists(f):
+                print(f"  {name} [{ptype}]: no {os.path.basename(f)} in --flowed_dir, skipped")
+                continue
+            z = np.load(f, allow_pickle=False)
+            if not np.array_equal(z["cell_ids"].astype(str), a.obs_names[r0].astype(str).values):
+                raise SystemExit(f"{f}: cell_ids do not match the day-{days[i]:g} cells of the h5ad")
+            end = np.asarray(z["end"], dtype=np.float32)
+        else:
+            end = flow(node, X[r0], i, j, args.steps, args.batch, device)
         np.savez_compressed(os.path.join(out, f"flowed_{days[i]:g}_to_{days[j]:g}.npz"),
                             cell_ids=a.obs_names[r0].astype(str).values, start=X[r0], end=end)
 
